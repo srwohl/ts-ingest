@@ -65,7 +65,10 @@ auto parse_attribute_name(const std::string &full_attr_name) -> ParsedAttributeN
 } // namespace
 
 PullIngestor::PullIngestor(AppConfig config, TimescaleWriter &writer, std::atomic<bool> &run_flag)
-    : config_(std::move(config)), writer_(writer), run_flag_(run_flag)
+    : config_(std::move(config)),
+      writer_(writer),
+      run_flag_(run_flag),
+      event_queue_(static_cast<size_t>(config_.event_queue_size) * config_.attributes.size())
 {
 }
 
@@ -85,11 +88,7 @@ void PullIngestor::run()
                   << " batch_age_ms=" << config_.max_batch_age_ms << '\n';
     }
 
-    std::vector<BufferedEvent> buffered_events;
-    buffered_events.reserve(config_.max_batch_rows);
-
-    bool has_batch_rows = false;
-    auto oldest_in_batch = std::chrono::steady_clock::now();
+    std::thread writer_thread([this] { writer_loop(); });
 
     std::size_t next_subscription = 0;
     auto last_report = std::chrono::steady_clock::now();
@@ -111,36 +110,32 @@ void PullIngestor::run()
 
             const auto before = metrics_.pulled_events;
             pull_config_events(subscription);
-            pull_one(subscription, buffered_events, oldest_in_batch, has_batch_rows);
+            pull_one(subscription);
             if(metrics_.pulled_events != before)
             {
                 any_events_pulled = true;
             }
-
-            flush_if_needed(std::chrono::steady_clock::now(), buffered_events, oldest_in_batch, has_batch_rows, false);
         }
 
         next_subscription = (next_subscription + 1) % subscriptions_.size();
 
-        flush_if_needed(std::chrono::steady_clock::now(), buffered_events, oldest_in_batch, has_batch_rows, false);
-
         if(config_.verbose)
         {
-            const auto now = std::chrono::steady_clock::now();
-            if(now - last_report >= std::chrono::seconds(1))
+            const auto now2 = std::chrono::steady_clock::now();
+            if(now2 - last_report >= std::chrono::seconds(1))
             {
                 std::cerr << "metrics subscribed=" << subscriptions_.size()
                           << " pulled=" << metrics_.pulled_events
                           << " config_events=" << metrics_.pulled_config_events
                           << " queued=" << metrics_.queued_events
-                          << " buffered=" << buffered_events.size()
+                          << " event_queue_approx=" << event_queue_.size_approx()
                           << " dropped_null=" << metrics_.dropped_null_events
                           << " sub_errors=" << metrics_.subscription_errors
                           << " resubscribe_attempts=" << metrics_.resubscribe_attempts
                           << " resubscribe_successes=" << metrics_.resubscribe_successes
-                          << " flushes=" << metrics_.flush_count
+                          << " flushes=" << metrics_.flush_count.load(std::memory_order_relaxed)
                           << " written=" << writer_.total_rows_written() << '\n';
-                last_report = now;
+                last_report = now2;
             }
         }
 
@@ -150,14 +145,104 @@ void PullIngestor::run()
         }
     }
 
-    flush_if_needed(std::chrono::steady_clock::now(), buffered_events, oldest_in_batch, has_batch_rows, true);
+    // Final drain: pull any events still sitting in Tango's internal queues
+    // before we unsubscribe. Must happen while the subscription IDs are still
+    // valid and before unsubscribe_all() needs to acquire Tango-internal locks.
+    for(auto &subscription : subscriptions_)
+    {
+        if(!subscription.active)
+        {
+            continue;
+        }
+        pull_config_events(subscription);
+        pull_one(subscription);
+    }
 
+    // Unsubscribe while the writer thread is still running. Tango's delivery
+    // threads will deadlock if their internal queues are full and nobody is
+    // draining — unsubscribing stops them from pushing before that happens.
     unsubscribe_all();
+
+    // Signal the writer to stop and wait for it to flush everything in the
+    // MPSC queue to the DB before we return.
+    writer_stop_.store(true, std::memory_order_release);
+    writer_thread.join();
 }
 
 auto PullIngestor::metrics() const -> const IngestMetrics &
 {
     return metrics_;
+}
+
+void PullIngestor::writer_loop()
+{
+    std::vector<BufferedEvent> batch;
+    batch.reserve(config_.max_batch_rows);
+    const auto timeout_us = static_cast<int64_t>(config_.max_batch_age_ms) * 1000;
+
+    for(;;)
+    {
+        // Swap pending add_attribute requests out under a short lock so
+        // subscription threads are never blocked for a full DB round-trip.
+        std::queue<PendingAdd> local_adds;
+        {
+            std::lock_guard<std::mutex> lock(pending_add_mutex_);
+            local_adds.swap(pending_adds_);
+        }
+        while(!local_adds.empty())
+        {
+            auto &a = local_adds.front();
+            try
+            {
+                writer_.add_attribute(a.name, a.type, a.format, a.write_type);
+            }
+            catch(const std::exception &err)
+            {
+                std::lock_guard<std::mutex> lock(log_mutex_);
+                std::cerr << "Warning: add_attribute failed for " << a.name << ": " << err.what() << '\n';
+            }
+            local_adds.pop();
+        }
+
+        if(writer_stop_.load(std::memory_order_relaxed))
+        {
+            // drain remaining events without blocking
+            batch.clear();
+            while(event_queue_.try_dequeue_bulk(std::back_inserter(batch), config_.max_batch_rows) > 0)
+            {
+                try
+                {
+                    writer_.flush(batch);
+                }
+                catch(const std::exception &err)
+                {
+                    std::lock_guard<std::mutex> lock(log_mutex_);
+                    std::cerr << "Error flushing events on shutdown: " << err.what() << '\n';
+                }
+                ++metrics_.flush_count;
+                batch.clear();
+            }
+            break;
+        }
+
+        batch.clear();
+        const size_t count = event_queue_.wait_dequeue_bulk_timed(
+            std::back_inserter(batch), config_.max_batch_rows, timeout_us);
+
+        if(count > 0)
+        {
+            try
+            {
+                writer_.flush(batch);
+            }
+            catch(const std::exception &err)
+            {
+                std::lock_guard<std::mutex> lock(log_mutex_);
+                std::cerr << "Error flushing " << count << " events: " << err.what() << '\n';
+            }
+            ++metrics_.flush_count;
+        }
+    }
 }
 
 void PullIngestor::subscribe_all()
@@ -309,8 +394,8 @@ auto PullIngestor::activate_subscription(Subscription &subscription, std::shared
         step_start = std::chrono::steady_clock::now();
         if(config_.add_attributes)
         {
-            std::lock_guard<std::mutex> lock(writer_mutex_);
-            writer_.add_attribute(subscription.attr_name, info.data_type, info.data_format, info.writable);
+            std::lock_guard<std::mutex> lock(pending_add_mutex_);
+            pending_adds_.push({subscription.attr_name, info.data_type, info.data_format, info.writable});
         }
         const auto add_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - step_start);
@@ -653,10 +738,7 @@ void PullIngestor::pull_config_events(Subscription &subscription)
     }
 }
 
-void PullIngestor::pull_one(Subscription &subscription,
-                            std::vector<BufferedEvent> &buffered_events,
-                            std::chrono::steady_clock::time_point &oldest_in_batch,
-                            bool &has_batch_rows)
+void PullIngestor::pull_one(Subscription &subscription)
 {
     if(subscription.proxy == nullptr || subscription.event_id < 0)
     {
@@ -706,45 +788,11 @@ void PullIngestor::pull_one(Subscription &subscription,
             event->attr_value = new Tango::DeviceAttribute();
         }
 
-        buffered_events.push_back(BufferedEvent{
+        event_queue_.enqueue(BufferedEvent{
             .event = std::move(event),
             .event_type = subscription.event_type,
         });
 
         ++metrics_.queued_events;
-
-        if(!has_batch_rows)
-        {
-            oldest_in_batch = std::chrono::steady_clock::now();
-            has_batch_rows = true;
-        }
     }
-}
-
-void PullIngestor::flush_if_needed(const std::chrono::steady_clock::time_point now,
-                                   std::vector<BufferedEvent> &buffered_events,
-                                   std::chrono::steady_clock::time_point &oldest_in_batch,
-                                   bool &has_batch_rows,
-                                   bool force)
-{
-    if(!has_batch_rows)
-    {
-        return;
-    }
-
-    const bool max_rows_reached = buffered_events.size() >= config_.max_batch_rows;
-    const bool max_age_reached =
-        now - oldest_in_batch >= std::chrono::milliseconds(static_cast<int64_t>(config_.max_batch_age_ms));
-
-    if(!force && !max_rows_reached && !max_age_reached)
-    {
-        return;
-    }
-
-    writer_.flush(buffered_events);
-    ++metrics_.flush_count;
-
-    buffered_events.clear();
-    has_batch_rows = false;
-    oldest_in_batch = now;
 }

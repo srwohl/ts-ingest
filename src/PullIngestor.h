@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <string>
 #include <vector>
 
+#include <blockingconcurrentqueue.h>
 #include <tango/tango.h>
 
 struct IngestMetrics
@@ -19,7 +21,7 @@ struct IngestMetrics
     uint64_t pulled_config_events{0};
     uint64_t queued_events{0};
     uint64_t dropped_null_events{0};
-    uint64_t flush_count{0};
+    std::atomic<uint64_t> flush_count{0};
     uint64_t subscribed_attributes{0};
     uint64_t skipped_attributes{0};
     uint64_t subscription_errors{0};
@@ -50,6 +52,14 @@ class PullIngestor
         bool active{false};
     };
 
+    struct PendingAdd
+    {
+        std::string name;
+        int type;
+        int format;
+        int write_type;
+    };
+
     void subscribe_all();
     auto make_subscription(const AttributeRequest &attribute) -> Subscription;
     void activate_subscriptions_concurrently(const std::vector<Subscription *> &subscriptions, bool is_retry);
@@ -67,23 +77,24 @@ class PullIngestor
     auto subscribe_event(Tango::DeviceProxy &proxy, const std::string &device_attr_name) const -> int;
 
     void pull_config_events(Subscription &subscription);
-    void pull_one(Subscription &subscription,
-                  std::vector<BufferedEvent> &buffered_events,
-                  std::chrono::steady_clock::time_point &oldest_in_batch,
-                  bool &has_batch_rows);
+    void pull_one(Subscription &subscription);
 
-    void flush_if_needed(const std::chrono::steady_clock::time_point now,
-                         std::vector<BufferedEvent> &buffered_events,
-                         std::chrono::steady_clock::time_point &oldest_in_batch,
-                         bool &has_batch_rows,
-                         bool force);
+    void writer_loop();
 
+    // config_ must be declared before event_queue_ (member init order)
     AppConfig config_;
     TimescaleWriter &writer_;
     std::atomic<bool> &run_flag_;
     std::vector<Subscription> subscriptions_;
     IngestMetrics metrics_;
-    std::mutex writer_mutex_;
     std::mutex metrics_mutex_;
     mutable std::mutex log_mutex_;
+
+    moodycamel::BlockingConcurrentQueue<BufferedEvent> event_queue_;
+    std::atomic<bool> writer_stop_{false};
+
+    // add_attribute calls from subscription threads are queued here and
+    // drained by the writer thread before each flush to avoid racing on db_
+    std::mutex pending_add_mutex_;
+    std::queue<PendingAdd> pending_adds_;
 };

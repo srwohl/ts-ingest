@@ -3,6 +3,7 @@
 #include <hdb++/AbstractDB.h>
 #include <tango/tango.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,6 +37,6 @@ class TimescaleWriter
     bool dry_run_;
     bool batch_insert_supported_{false};
 
-    uint64_t total_rows_written_{0};
+    std::atomic<uint64_t> total_rows_written_{0};
     std::unique_ptr<hdbpp::AbstractDB> db_;
 };

@@ -15,6 +15,14 @@ find_package(Tango REQUIRED)
 find_package(libhdbpp 2 REQUIRED)
 find_package(Threads REQUIRED)
 
+include(FetchContent)
+FetchContent_Declare(
+    concurrentqueue
+    GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git
+    GIT_TAG        v1.0.4
+)
+FetchContent_MakeAvailable(concurrentqueue)
+
 if(NOT DEFINED BACKEND_TARGET_SHARED)
     set(BACKEND_TARGET_SHARED libhdbpp::libhdbpp_shared_library)
 endif()
@@ -33,7 +41,8 @@ target_link_libraries(hdbpp-ts-ingest
     PRIVATE
         Tango::Tango
         ${BACKEND_TARGET_SHARED}
-        Threads::Threads)
+        Threads::Threads
+        concurrentqueue)
 
 target_compile_options(hdbpp-ts-ingest
     PRIVATE
