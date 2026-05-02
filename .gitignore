@@ -1,0 +1,32 @@
+# Build artifacts
+/build/
+/build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/compile_commands.json
+/Makefile
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Runtime environments
+/.pixi/
+/.tango-runtime/
+
+# Performance profiler outputs
+perf.data
+perf.data.*
+perf-*.data
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Keep committed test attributes
+!tangotest.attrs

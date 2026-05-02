@@ -1,0 +1,46 @@
+[workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+cmake = ">=3.28"
+ninja = "*"
+pkg-config = "*"
+cxx-compiler = "*"
+cpptango = "9.4.*"
+omniorb = "4.2.*"
+cppzmq = "*"
+libhdbpp = "2.1.*"
+libhdbpp-timescale = ">=2.4.2,<2.5"
+jive = ">=7.46,<8"
+tango-test = ">=3.13,<4"
+tango-database = "5.28.*"
+
+[activation.env]
+TANGO_HOST = "127.0.0.1:11000"
+
+[tasks]
+configure = "cmake -S . -B build-pixi -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_PREFIX_PATH=$CONDA_PREFIX -DCMAKE_CXX_FLAGS=-I$CONDA_PREFIX/include/tango"
+build = "cmake --build build-pixi -j"
+clean-build = "rm -rf build-pixi"
+test = "TangoTest test"
+probe-all-attrs = { cmd = "pixi run -e runtime python scripts/probe_tangotest_attrs.py --device sys/tg_test/1"}
+poll-attrs = "pixi run -e runtime python scripts/start_polling_attrs.py --attr-file tangotest.attrs --period-ms 1000"
+start-timescale = "docker start hdbpp-timescale-test >/dev/null 2>&1 || docker run -d --name hdbpp-timescale-test -e POSTGRES_PASSWORD=password -e POSTGRES_USER=postgres -p 15432:5432 registry.gitlab.com/tango-controls/hdbpp/hdbpp-timescale-project/hdbpp-pg17-timescale-full:main"
+stop-timescale = "docker stop hdbpp-timescale-test"
+psql-timescale = "docker exec -it -e PGPASSWORD=password hdbpp-timescale-test psql -U postgres -d hdb"
+
+[feature.runtime.dependencies]
+python = "3.11.*"
+pytango = "10.1.*"
+cpptango = "10.1.*"
+
+[feature.runtime.tasks]
+db = "python -m tango.databaseds.database 2"
+
+[feature.runtime.activation.env]
+TANGO_HOST = "127.0.0.1:11000"
+PYTANGO_DATABASE_NAME = "$PIXI_PROJECT_ROOT/.tango-runtime/tango_database.db"
+
+[environments]
+runtime = { features = ["runtime"], no-default-feature = true }
