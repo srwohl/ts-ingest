@@ -40,6 +40,8 @@ int main(int argc, char **argv)
         const auto &metrics = ingestor.metrics();
         std::cout << "Stopped. pulled=" << metrics.pulled_events << " queued=" << metrics.queued_events
                   << " dropped_null=" << metrics.dropped_null_events << " flushes=" << metrics.flush_count
+                  << " high_water_pulls=" << metrics.high_water_pulls
+                  << " saturated_pulls=" << metrics.saturated_pulls
                   << " written=" << writer.total_rows_written() << '\n';
 
         return 0;
